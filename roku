@@ -1,26 +1,35 @@
 #!/usr/bin/python3 -I
-# Remote for the Roku TV: roku [remote/menu/status/apps/open APP/type TEXT/find/MODE/BUTTON...]
+# Remote for the Roku TV: roku [status/apps/open APP/youtube/videos/volume N/sleep MIN/type TEXT/MODE/BUTTON...]; AI: roku --json actions
 """usage:
   roku                 remote in this terminal (arrows, Enter, space...)
   roku menu            the same as a pop-up menu (rofi)
   roku BUTTON...       press buttons: roku home   roku up up ok   roku volup*5
   roku open APP        open an app by name (part of it is enough)
   roku youtube WORDS   play the first YouTube match (or give a link)
+  roku videos WORDS    list YouTube matches and pick one
+  roku volume [N]      show the volume, or set it to exactly N (0-100)
+  roku sleep [MIN|off] turn the TV off in MIN minutes, show or cancel the timer
   roku apps            list the apps on the TV
   roku type TEXT       type into the box on the TV's screen
   roku status          is the TV on, and what is it showing
   roku photos          your own pictures as the screensaver (roku photos help)
   roku find [IP]       look for the TV again, or set its address by hand
   roku MODE            run a mode from ~/.config/roku/modes (movie, night...)
+  roku actions         everything you can do, with the TV's apps and your modes
+  roku watch [URL...]  print each change on the TV, and send it to webhooks
+  roku serve [PORT] [--lan]   let other programs send commands (needs a token)
+  roku --json ...      answers as JSON, for scripts and AI
 buttons: home back up down left right ok play rew fwd replay info search
          volup voldown mute on off chup chdown hdmi1-4 tuner enter backspace"""
-import ipaddress, json, os, re, select, socket, subprocess, sys, termios, time, tty
+import hmac, http.server, ipaddress, json, os, re, secrets, select, socket, subprocess, sys, termios, time, tty
 import urllib.error, urllib.parse, urllib.request
 import xml.etree.ElementTree as ET
 
 CONF = os.path.expanduser("~/.config/roku")
 ADDR, MODES = CONF + "/address", CONF + "/modes"
 PHOTOS = os.path.join(os.path.dirname(os.path.realpath(__file__)), "roku-photos")
+HOOKS, TOKEN = CONF + "/webhooks", CONF + "/token"
+SELF = os.path.realpath(__file__)
 TVMAC = CONF + "/mac"   # optional: the TV's hardware address, to always pick the same one
 KEYS = dict(home="Home", back="Back", up="Up", down="Down", left="Left", right="Right",
     ok="Select", play="Play", pause="Play", rew="Rev", fwd="Fwd", replay="InstantReplay",
@@ -29,14 +38,20 @@ KEYS = dict(home="Home", back="Back", up="Up", down="Down", left="Left", right="
     hdmi2="InputHDMI2", hdmi3="InputHDMI3", hdmi4="InputHDMI4", tuner="InputTuner",
     enter="Enter", backspace="Backspace")
 DEFAULT_MODES = """# One mode per line: NAME = step, step...
-# Steps: any button (volup*3 repeats), open APP, wait SECONDS
+# Steps: any button (volup*3 repeats), open APP, wait SECONDS, volume N, sleep MINUTES
 movie = on, wait 3, open Jellyfin
 night = voldown*5
 """
 web = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # never via a proxy
 base = None
+JSON = False
 
-class Oops(Exception): pass
+class Oops(Exception):
+    def __init__(self, text, code=0): super().__init__(text); self.code = code
+
+def out(data, text):   # one answer, for a person or for a program
+    print(json.dumps(data, ensure_ascii=False) if JSON else text, flush=True)
+def did(text): out({"ok": True, "did": text}, text)
 
 def home_ip(ip):
     try: a = ipaddress.ip_address(ip)
@@ -113,8 +128,8 @@ def call(path, post=False, retry=True):
             return r.read(2000000)
     except urllib.error.HTTPError as e:
         if e.code in (401, 403): raise Oops("the TV refused. On the TV set Settings > System > "
-            "Advanced system settings > Control by mobile apps to Enabled")
-        raise Oops(f"the TV answered with error {e.code}")
+            "Advanced system settings > Control by mobile apps to Enabled", e.code)
+        raise Oops(f"the TV answered with error {e.code}", e.code)
     except OSError:
         if retry and not os.environ.get("ROKU_TEST"):   # its address may have changed
             base = f"http://{find()}:8060"; return call(path, post, False)
@@ -137,20 +152,82 @@ def open_app(name):
     if len(hit) > 1: raise Oops("which one? " + ", ".join(a[0] for a in hit))
     call("/launch/" + urllib.parse.quote(hit[0][1], safe=""), True); return hit[0][0]
 
-def youtube(text):   # 837 is YouTube's app number on every Roku
+def videos(text, most=8):
+    url = os.environ.get("ROKU_TEST_YOUTUBE") or "https://www.youtube.com/results?" + urllib.parse.urlencode({"search_query": text})
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept-Language": "en", "Cookie": "SOCS=CAI"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as f: page = f.read().decode("utf-8", "replace")
+    except OSError as e: raise Oops(f"cannot search YouTube: {e}")
+    word = r'("(?:[^"\\]|\\.)*")'; found = []
+    for part in page.split('"videoRenderer":{')[1:]:
+        g = lambda before: (lambda m: clean(json.loads(m[1])) if m else "")(re.search(before + word, part))
+        vid, title = g(r'^"videoId":'), g(r'"title":\{"runs":\[\{"text":')
+        if re.fullmatch(r"[\w-]{11}", vid) and title and len(found) < most:
+            found.append({"title": title, "channel": g(r'"ownerText":\{"runs":\[\{"text":'),
+                "length": g(r'"lengthText":\{.*?"simpleText":') if '"lengthText"' in part else "", "link": "https://youtu.be/" + vid})
+    if not found: raise Oops("YouTube found no video for that")
+    return found
+
+def play(link):   # 837 is YouTube's app number on every Roku
+    call(f"/launch/837?contentId={link[-11:]}&mediaType=video", True)
+
+def youtube(text):
     m = re.search(r"(?:[?&]v=|youtu\.be/|shorts/|live/)([\w-]{11})(?![\w-])", text)
-    vid, title = (m[1], text) if m else (None, None)
-    if not vid:
-        url = "https://www.youtube.com/results?" + urllib.parse.urlencode({"search_query": text})
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept-Language": "en", "Cookie": "SOCS=CAI"})
-        try:
-            with urllib.request.urlopen(req, timeout=20) as f: page = f.read().decode("utf-8", "replace")
-        except OSError as e: raise Oops(f"cannot search YouTube: {e}")
-        m = re.search(r'"videoRenderer":\{"videoId":"([\w-]{11})".*?"title":\{"runs":\[\{"text":("(?:[^"\\]|\\.)*")', page)
-        if not m: raise Oops("YouTube found no video for that")
-        vid, title = m[1], clean(json.loads(m[2]))
-    print(f"found: {title} | https://www.youtube.com/watch?v={vid}", flush=True)
-    call(f"/launch/837?contentId={vid}&mediaType=video", True); print("sent to the TV")
+    v = {"title": text, "link": "https://youtu.be/" + m[1]} if m else videos(text, 1)[0]
+    play(v["link"]); out({"ok": True, "did": "sent to the TV", **v}, f"sent to the TV: {v['title']} | {v['link']}")
+
+def pick_video(text):
+    vs = videos(text)
+    out(vs, "\n".join(f"{i}  {v['title']} | {v['channel']} | {v['length'] or 'live'} | {v['link']}" for i, v in enumerate(vs, 1)))
+    if JSON or not (sys.stdin.isatty() and sys.stdout.isatty()): return
+    n = input("number to play (Enter for none): ").strip()
+    if n.isdigit() and 1 <= int(n) <= len(vs): play(vs[int(n) - 1]["link"]); print("sent to the TV")
+
+def volume():
+    try: g = xml("/query/audio-device").find("global")
+    except Oops as e:
+        if e.code == 404: g = None
+        else: raise
+    n = g.findtext("volume", "") if g is not None else ""
+    if not n.strip().isdigit(): raise Oops("this TV cannot tell its volume. To set it anyway, by going all the way down first: roku volume N --from-zero", 404)
+    return int(n), g.findtext("muted") == "true"
+
+def set_volume(want, zero=False):
+    if zero:
+        for k in ["VolumeDown"] * 100 + ["VolumeUp"] * want: press(k)
+        return want
+    now = volume()[0]
+    for _ in range(4):   # press, look, correct
+        if now == want: return now
+        for _ in range(abs(want - now)): press("VolumeUp" if want > now else "VolumeDown")
+        for _ in range(6):
+            time.sleep(0.3); now = volume()[0]
+            if now == want: return now
+    raise Oops(f"the volume is {now}, it did not reach {want}")
+
+def percent(t):
+    if not (t.isdigit() and int(t) <= 100): raise Oops("the volume is a number from 0 to 100")
+    return int(t)
+
+def user(*a):
+    try: return subprocess.run(a, capture_output=True, text=True)
+    except FileNotFoundError: raise Oops("the sleep timer needs systemd")
+
+def minutes(t):
+    if not (t.isdigit() and 1 <= int(t) <= 720): raise Oops("the sleep timer takes 1 to 720 minutes, or off")
+    return int(t)
+
+def sleep_timer(n=None):   # systemd keeps the time, so nothing of ours stays running
+    if n is None:
+        r = user("systemctl", "--user", "show", "roku-sleep.timer", "-p", "ActiveState,Description").stdout
+        return (re.search(r"Description=(.*)", r) or [0, ""])[1] if "ActiveState=active" in r else ""
+    user("systemctl", "--user", "stop", "roku-sleep.timer")
+    if not n: return ""
+    at = "TV off at " + time.strftime("%H:%M", time.localtime(time.time() + n * 60))
+    r = user("systemd-run", "--user", "--collect", "--unit=roku-sleep", "--description=" + at,
+        f"--on-active={n}min", "--timer-property=AccuracySec=1s", SELF, "off")
+    if r.returncode: raise Oops("cannot start the timer: " + r.stderr.strip())
+    return at
 
 def modes():
     if not os.path.exists(MODES):
@@ -164,6 +241,8 @@ def modes():
 
 def check(s):
     w, _, rest = s.partition(" "); b, _, n = s.lower().partition("*")
+    if w == "volume": return percent(rest)
+    if w == "sleep": return minutes(rest)
     if (w == "open" and rest) or (w == "wait" and re.fullmatch(r"\d+(\.\d+)?", rest)): return
     if b not in KEYS or (n and not n.isdigit()) or ("*" in s and not n): raise Oops(f"unknown button or step: {s}  (see: roku help)")
 
@@ -171,6 +250,8 @@ def step(s):
     w, _, rest = s.partition(" ")
     if w == "open": open_app(rest)
     elif w == "wait": time.sleep(min(float(rest), 60))
+    elif w == "volume": set_volume(int(rest))
+    elif w == "sleep": sleep_timer(int(rest))
     else:
         b, _, n = s.lower().partition("*")
         for _ in range(min(int(n or 1), 50)): press(KEYS[b])
@@ -179,12 +260,95 @@ def run(steps):
     for s in steps: check(s)      # all are checked before the first is pressed
     for s in steps: step(s)
 
-def status():
+def state():
     i = xml("/query/device-info"); g = lambda k: clean(i.findtext(k))
-    print(f"{g('friendly-model-name') or g('model-name') or 'Roku'}, Roku OS {g('software-version')}, power: {g('power-mode') or 'unknown'}")
-    if g("ecp-setting-mode"): print("control by mobile apps:", g("ecp-setting-mode"))
     a = xml("/query/active-app").find("app")
-    print("showing:", clean(a.text) if a is not None else "unknown")
+    s = {"model": g("friendly-model-name") or g("model-name") or "Roku", "os": g("software-version"), "power": g("power-mode") or "unknown",
+        "control": g("ecp-setting-mode"), "app": clean(a.text) if a is not None else "unknown",
+        "playing": None, "position": None, "duration": None, "volume": None, "muted": None}
+    if s["control"] == "limited": return s      # the TV refuses the rest
+    try:
+        p = xml("/query/media-player"); s["playing"] = clean(p.get("state"))
+        for k in ("position", "duration"):
+            m = re.match(r"\d+", p.findtext(k) or ""); s[k] = int(m[0]) // 1000 if m else None
+    except Oops: pass
+    try: s["volume"], s["muted"] = volume()
+    except Oops: pass
+    return s
+
+def status():
+    s = state(); t = lambda n: f"{n // 3600}:{n // 60 % 60:02}:{n % 60:02}"
+    lines = [f"{s['model']}, Roku OS {s['os']}, power: {s['power']}"]
+    if s["control"]: lines.append("control by mobile apps: " + s["control"])
+    lines.append("showing: " + s["app"])
+    if s["position"] is not None: lines.append(f"{s['playing']}: {t(s['position'])}" + (f" of {t(s['duration'])}" if s["duration"] else ""))
+    if s["volume"] is not None: lines.append(f"volume: {s['volume']}" + (" (muted)" if s["muted"] else ""))
+    out(s, "\n".join(lines))
+
+ACTIONS = [("status", "power, app on screen, playback and volume"), ("apps", "apps on the TV"), ("open APP", "open an app by part of its name"),
+    ("youtube WORDS|LINK", "play the first match, or a link"), ("videos WORDS", "list YouTube matches; play one with: youtube LINK"),
+    ("volume", "show the volume"), ("volume N", "set the volume, 0-100"), ("sleep MINUTES", "turn the TV off later"), ("sleep", "show the timer"),
+    ("sleep off", "cancel the timer"), ("type TEXT", "type into the box on the TV's screen"), ("MODE", "run one of the modes"),
+    ("BUTTON...", "press buttons in order; volup*5 repeats")]
+def actions():
+    d = {"use": "roku --json ACTION", "actions": [{"action": a, "does": b} for a, b in ACTIONS], "buttons": list(KEYS), "modes": modes()}
+    try: d["apps"] = [n for n, _ in apps()]
+    except Oops as e: d["apps"] = []; d["apps_error"] = str(e)
+    out(d, "\n".join([f"{a:20} {b}" for a, b in ACTIONS] + ["", "buttons: " + " ".join(KEYS), "modes: " + ", ".join(d["modes"]),
+        "apps: " + (", ".join(d["apps"]) or d.get("apps_error", ""))]))
+
+def watch(urls):   # one JSON line for each change; the same is sent to each webhook
+    urls = urls or [l for l in read(HOOKS).splitlines() if l.strip() and not l.startswith("#")]
+    for u in urls:
+        if not re.match(r"https?://", u): raise Oops("a webhook starts with http:// or https://")
+    old = None
+    while True:
+        try: new = state()
+        except Oops: new = {**(old or {}), "power": "unreachable"}
+        for k in ("power", "app", "playing", "volume", "muted"):
+            if old is None or new.get(k) == old.get(k): continue
+            line = json.dumps({"event": k, "was": old.get(k), "now": new.get(k), "time": int(time.time()), "tv": new}, ensure_ascii=False)
+            print(line, flush=True)
+            for u in urls:
+                try: urllib.request.urlopen(urllib.request.Request(u, line.encode(), {"Content-Type": "application/json"}), timeout=5).close()
+                except (OSError, ValueError) as e: print(f"webhook {urllib.parse.urlsplit(u).hostname}: {e}", file=sys.stderr)
+        old = new; time.sleep(30 if new["power"] == "unreachable" else 2)
+
+REMOTE_OK = {"status", "apps", "actions", "open", "youtube", "videos", "volume", "sleep", "type"}
+def serve(a):
+    lan = "--lan" in a; a = [x for x in a if x != "--lan"]
+    if len(a) > 1 or (a and not (a[0].isdigit() and int(a[0]) < 65536)): raise Oops("roku serve [PORT] [--lan]")
+    nets = home_nets() if lan else []
+    if lan and not nets: raise Oops("not connected to a home network")
+    if not read(TOKEN):
+        os.makedirs(CONF, exist_ok=True)
+        with os.fdopen(os.open(TOKEN, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f: f.write(secrets.token_urlsafe(24) + "\n")
+    token = read(TOKEN).encode()
+    class Door(http.server.BaseHTTPRequestHandler):
+        timeout = 10
+        def log_message(self, *a): pass
+        def answer(self, code, body):
+            self.send_response(code); self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+        def no(self, code, why): self.answer(code, json.dumps({"ok": False, "error": why}).encode())
+        def do_POST(self):
+            if not hmac.compare_digest(self.headers.get("Authorization", "").encode("latin1", "replace"), b"Bearer " + token): return self.no(401, "wrong or missing token")
+            n = self.headers.get("Content-Length", "")
+            if not n.isdigit() or int(n) > 10000: return self.no(400, "send a short JSON list")
+            try: run_ = json.loads(self.rfile.read(int(n)))
+            except ValueError: run_ = None
+            if not (isinstance(run_, list) and run_ and all(isinstance(x, str) and "\0" not in x for x in run_)): return self.no(400, 'send a JSON list, like ["volume", "15"]')
+            c = run_[0].lower()
+            if c not in REMOTE_OK and c not in modes() and c.partition("*")[0] not in KEYS: return self.no(400, "unknown action, see: actions")
+            try: r = subprocess.run([SELF, "--json", *run_], capture_output=True, stdin=subprocess.DEVNULL, timeout=180)
+            except subprocess.TimeoutExpired: return self.no(504, "took too long")
+            self.answer(200 if r.returncode == 0 else 502, r.stdout or b'{"ok": false, "error": "failed"}')
+    ip = str(nets[0].ip) if lan else "127.0.0.1"
+    try: door = http.server.ThreadingHTTPServer((ip, int(a[0]) if a else 8765), Door)
+    except OSError as e: raise Oops(f"cannot open the port: {e}")
+    print(f"""ready on http://{ip}:{door.server_port} until you press Ctrl+C. The token is in {TOKEN}
+curl -H "Authorization: Bearer $(cat {TOKEN})" -d '["volume", "15"]' http://{ip}:{door.server_port}""", flush=True)
+    door.serve_forever()
 
 PAD = {"\x1b[A": "up", "\x1b[B": "down", "\x1b[C": "right", "\x1b[D": "left", "\r": "ok", "\n": "ok",
     " ": "play", "\x7f": "back", "h": "home", "+": "volup", "=": "volup", "-": "voldown", "m": "mute",
@@ -238,6 +402,8 @@ def menu():
         run([c])
 
 def main(a):
+    global JSON
+    if a and a[0] == "--json": JSON = True; a = a[1:] or ["actions"]
     c = a[0].lower() if a else "remote"
     if c in ("help", "-h", "--help"): print(__doc__); print("modes:", ", ".join(modes()))
     elif c == "photos": os.execv(PHOTOS, [PHOTOS, *a[1:]])
@@ -246,19 +412,29 @@ def main(a):
         try: menu()
         except Oops as e: subprocess.run(["notify-send", "Roku", str(e)])
     elif c == "status": status()
-    elif c == "apps": print("\n".join(n for n, _ in apps()))
-    elif c == "open" and a[1:]: print("opened", open_app(" ".join(a[1:])))
+    elif c == "actions": actions()
+    elif c == "apps": l = apps(); out([{"name": n, "id": i} for n, i in l], "\n".join(n for n, _ in l))
+    elif c == "open" and a[1:]: did("opened " + open_app(" ".join(a[1:])))
     elif c == "youtube" and a[1:]: youtube(" ".join(a[1:]))
-    elif c == "type" and a[1:]: typing(" ".join(a[1:]))
+    elif c == "videos" and a[1:]: pick_video(" ".join(a[1:]))
+    elif c == "volume" and len(a) == 1: n, m = volume(); out({"volume": n, "muted": m}, f"{n}" + (" (muted)" if m else ""))
+    elif c == "volume" and a[2:] in ([], ["--from-zero"]): did(f"volume {set_volume(percent(a[1]), bool(a[2:]))}")
+    elif c == "sleep" and len(a) == 1: t = sleep_timer(); out({"timer": t or None}, t or "no timer")
+    elif c == "sleep" and len(a) == 2: did(sleep_timer(0 if a[1] == "off" else minutes(a[1])) or "timer off")
+    elif c == "watch": watch(a[1:])
+    elif c == "serve": serve(a[1:])
+    elif c == "type" and a[1:]: typing(" ".join(a[1:])); JSON and did("typed")
     elif c == "find":
         if a[1:]:
             if not home_ip(a[1]): raise Oops("that is not a home network address")
             if not is_roku(a[1]): raise Oops("no Roku answers there")
-            save(a[1]); print("saved", a[1])
-        else: print("found and saved", find())
-    elif len(a) == 1 and c in modes(): run(modes()[c])
-    else: run(a)
+            save(a[1]); did("saved " + a[1])
+        else: did("found and saved " + find())
+    elif len(a) == 1 and c in modes(): run(modes()[c]); JSON and did("mode " + c)
+    else: run(a); JSON and did("pressed " + " ".join(a))
 
 try: main(sys.argv[1:])
-except Oops as e: sys.exit(str(e))
+except Oops as e:
+    if JSON: out({"ok": False, "error": str(e)}, ""); sys.exit(1)
+    sys.exit(str(e))
 except KeyboardInterrupt: pass

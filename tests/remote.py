@@ -11,6 +11,7 @@ class H(http.server.BaseHTTPRequestHandler):
     def out(s,b,c=200): s.send_response(c); s.send_header("Content-Length",str(len(b))); s.end_headers(); s.wfile.write(b)
     def do_POST(s): log.append(s.path); s.out(b"", 403 if deny else 200)
     def do_GET(s):
+        if s.path in ("/query/media-player","/query/audio-device"): return s.out(b"",404)
         s.out({"/query/apps":b'<apps><app id="12">Netflix</app><app id="99">Jellyfin</app><app id="5">Net Radio</app></apps>',
           "/query/active-app":b'<active-app><app id="12">Netflix</app></active-app>',
           "/query/device-info":b'<device-info><model-name>Fake</model-name><software-version>15.1</software-version><power-mode>PowerOn</power-mode></device-info>'}[s.path])
