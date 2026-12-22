@@ -63,6 +63,17 @@ roku --json videos lofi music
 Any action works with `--json` first. Mistakes give `{"ok": false, "error": "..."}` and exit code 1.
 To tell an AI about it: *"Control the TV with the `roku` command. Run `roku --json actions` to see what it can do."*
 
+Then ask in plain words: *"Put on some lofi, volume 15, and turn the TV off in an hour."*
+
+### Planned: your own TV channel, run by AI
+
+Not built yet. The idea:
+
+> "Give me a 90s Saturday morning: cartoons, old commercials, some music videos, and turn it off at noon."
+
+The AI picks the videos, and `roku channel` plays them one after another, like a real channel.
+Ask for "less talking, more music" halfway through and the lineup changes. Saved channels would play again without any AI.
+
 ## Webhooks
 
 **Out:** `roku watch` prints a line of JSON when the power, app, playback or volume changes, and sends it to each address in
