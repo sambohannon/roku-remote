@@ -116,7 +116,8 @@ python3 tests/photos.py
 
 They use a pretend Roku, so nothing happens on your TV.
 
-**Status:** new. Finding a TV and reading its status work on a Hisense Roku TV with Roku OS 16.
-Button presses, volume, playback details and the screensaver are so far tested only against the pretend Roku.
+**Status:** new. On a Hisense Roku TV with Roku OS 16, these work: finding the TV, button presses, listing apps,
+and reading the volume and playback. Setting an exact volume, YouTube, webhooks and the screensaver are so far
+tested only against the pretend Roku.
 
 Not affiliated with Roku. MIT licence.
