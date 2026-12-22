@@ -1,0 +1,264 @@
+#!/usr/bin/python3 -I
+# Remote for the Roku TV: roku [remote/menu/status/apps/open APP/type TEXT/find/MODE/BUTTON...]
+"""usage:
+  roku                 remote in this terminal (arrows, Enter, space...)
+  roku menu            the same as a pop-up menu (rofi)
+  roku BUTTON...       press buttons: roku home   roku up up ok   roku volup*5
+  roku open APP        open an app by name (part of it is enough)
+  roku youtube WORDS   play the first YouTube match (or give a link)
+  roku apps            list the apps on the TV
+  roku type TEXT       type into the box on the TV's screen
+  roku status          is the TV on, and what is it showing
+  roku photos          your own pictures as the screensaver (roku photos help)
+  roku find [IP]       look for the TV again, or set its address by hand
+  roku MODE            run a mode from ~/.config/roku/modes (movie, night...)
+buttons: home back up down left right ok play rew fwd replay info search
+         volup voldown mute on off chup chdown hdmi1-4 tuner enter backspace"""
+import ipaddress, json, os, re, select, socket, subprocess, sys, termios, time, tty
+import urllib.error, urllib.parse, urllib.request
+import xml.etree.ElementTree as ET
+
+CONF = os.path.expanduser("~/.config/roku")
+ADDR, MODES = CONF + "/address", CONF + "/modes"
+PHOTOS = os.path.join(os.path.dirname(os.path.realpath(__file__)), "roku-photos")
+TVMAC = CONF + "/mac"   # optional: the TV's hardware address, to always pick the same one
+KEYS = dict(home="Home", back="Back", up="Up", down="Down", left="Left", right="Right",
+    ok="Select", play="Play", pause="Play", rew="Rev", fwd="Fwd", replay="InstantReplay",
+    info="Info", search="Search", volup="VolumeUp", voldown="VolumeDown", mute="VolumeMute",
+    on="PowerOn", off="PowerOff", chup="ChannelUp", chdown="ChannelDown", hdmi1="InputHDMI1",
+    hdmi2="InputHDMI2", hdmi3="InputHDMI3", hdmi4="InputHDMI4", tuner="InputTuner",
+    enter="Enter", backspace="Backspace")
+DEFAULT_MODES = """# One mode per line: NAME = step, step...
+# Steps: any button (volup*3 repeats), open APP, wait SECONDS
+movie = on, wait 3, open Jellyfin
+night = voldown*5
+"""
+web = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # never via a proxy
+base = None
+
+class Oops(Exception): pass
+
+def home_ip(ip):
+    try: a = ipaddress.ip_address(ip)
+    except ValueError: return False
+    return a.version == 4 and a.is_private and not a.is_unspecified
+
+def mac_of(ip):
+    out = subprocess.run(["ip", "neigh", "show", ip], capture_output=True, text=True).stdout
+    m = re.search(r"lladdr (\S+)", out)
+    return m[1].lower() if m else ""
+
+def read(path):
+    try: return open(path).read().strip()
+    except OSError: return ""
+
+def is_roku(ip):
+    try:
+        with web.open(f"http://{ip}:8060/query/device-info", timeout=2) as r:
+            return b"<device-info" in r.read(100000)
+    except urllib.error.HTTPError as e: return e.code in (401, 403)
+    except OSError: return False
+
+def save(ip):
+    os.makedirs(CONF, exist_ok=True)
+    with open(ADDR, "w") as f: f.write(ip + "\n")
+
+def home_nets():   # real network cards only, so the search never goes into the VPN
+    nets = []
+    for l in subprocess.run(["ip", "-o", "-4", "addr"], capture_output=True, text=True).stdout.splitlines():
+        w = l.split(); i = ipaddress.ip_interface(w[3])
+        if os.path.exists(f"/sys/class/net/{w[1]}/device") and i.ip.is_private: nets.append(i)
+    return nets
+
+def find():
+    nets = home_nets()
+    if not nets: raise Oops("not connected to a home network")
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(0.5)
+    s.bind((str(nets[0].ip), 0))
+    s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(str(nets[0].ip)))
+    if read(TVMAC) and nets[0].network.num_addresses <= 1024:   # makes the TV show its hardware address
+        for h in nets[0].network.hosts():
+            try: s.sendto(b"", (str(h), 9))
+            except OSError: pass
+    msg = b'M-SEARCH * HTTP/1.1\r\nHost: 239.255.255.250:1900\r\nMan: "ssdp:discover"\r\nMX: 2\r\nST: roku:ecp\r\n\r\n'
+    found = []; end = time.time() + 4; sent = 0
+    while time.time() < end:
+        if sent < 2 and time.time() > end - 4 + sent:
+            try: s.sendto(msg, ("239.255.255.250", 1900))
+            except OSError as e: raise Oops(f"cannot search the home network: {e}")
+            sent += 1
+        try: data, (ip, _) = s.recvfrom(4096)
+        except socket.timeout: continue
+        if b"roku" in data.lower() and home_ip(ip) and ip not in found: found.append(ip)
+    want = read(TVMAC).lower()
+    if want:   # not answering the search? look for the known hardware address
+        for l in subprocess.run(["ip", "-4", "neigh"], capture_output=True, text=True).stdout.splitlines():
+            if want in l.lower() and l.split()[0] not in found: found.append(l.split()[0])
+    found = [ip for ip in found if is_roku(ip)]
+    known = [ip for ip in found if want and mac_of(ip) == want]
+    if known: found = known
+    if not found: raise Oops("no Roku found. Is the TV on, and on the same Wi-Fi?\n"
+        "Or set it by hand: roku find IP (on the TV: Settings > Network > About)")
+    if len(found) > 1: raise Oops("more than one Roku, choose one: " + "  ".join("roku find " + i for i in found))
+    save(found[0]); return found[0]
+
+def call(path, post=False, retry=True):
+    global base
+    if not base:
+        ip = os.environ.get("ROKU_TEST") or read(ADDR)
+        if not ip: ip = find()
+        base = f"http://{ip}" if ":" in ip else f"http://{ip}:8060"
+    try:
+        with web.open(urllib.request.Request(base + path, data=b"" if post else None), timeout=4) as r:
+            return r.read(2000000)
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403): raise Oops("the TV refused. On the TV set Settings > System > "
+            "Advanced system settings > Control by mobile apps to Enabled")
+        raise Oops(f"the TV answered with error {e.code}")
+    except OSError:
+        if retry and not os.environ.get("ROKU_TEST"):   # its address may have changed
+            base = f"http://{find()}:8060"; return call(path, post, False)
+        raise Oops("the TV does not answer")
+
+def press(k): call("/keypress/" + k, True)
+def typing(text):
+    for c in text: press("Lit_" + urllib.parse.quote(c, safe=""))
+def xml(path):
+    try: return ET.fromstring(call(path))
+    except ET.ParseError: raise Oops("the TV sent an answer I cannot read")
+def clean(s): return "".join(c for c in s or "" if c.isprintable())
+def apps(): return sorted(((clean(a.text), a.get("id", "")) for a in xml("/query/apps")), key=lambda a: a[0].lower())
+
+def open_app(name):
+    n = name.lower(); all_ = apps()
+    hit = [a for a in all_ if a[0].lower() == n] or [a for a in all_ if a[0].lower().startswith(n)] \
+        or [a for a in all_ if n in a[0].lower()]
+    if not hit: raise Oops(f"no app called {name!r} on the TV; see: roku apps")
+    if len(hit) > 1: raise Oops("which one? " + ", ".join(a[0] for a in hit))
+    call("/launch/" + urllib.parse.quote(hit[0][1], safe=""), True); return hit[0][0]
+
+def youtube(text):   # 837 is YouTube's app number on every Roku
+    m = re.search(r"(?:[?&]v=|youtu\.be/|shorts/|live/)([\w-]{11})(?![\w-])", text)
+    vid, title = (m[1], text) if m else (None, None)
+    if not vid:
+        url = "https://www.youtube.com/results?" + urllib.parse.urlencode({"search_query": text})
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept-Language": "en", "Cookie": "SOCS=CAI"})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as f: page = f.read().decode("utf-8", "replace")
+        except OSError as e: raise Oops(f"cannot search YouTube: {e}")
+        m = re.search(r'"videoRenderer":\{"videoId":"([\w-]{11})".*?"title":\{"runs":\[\{"text":("(?:[^"\\]|\\.)*")', page)
+        if not m: raise Oops("YouTube found no video for that")
+        vid, title = m[1], clean(json.loads(m[2]))
+    print(f"found: {title} | https://www.youtube.com/watch?v={vid}", flush=True)
+    call(f"/launch/837?contentId={vid}&mediaType=video", True); print("sent to the TV")
+
+def modes():
+    if not os.path.exists(MODES):
+        os.makedirs(CONF, exist_ok=True)
+        with open(MODES, "w") as f: f.write(DEFAULT_MODES)
+    d = {}
+    for l in read(MODES).splitlines():
+        if "=" in l and not l.lstrip().startswith("#"):
+            k, v = l.split("=", 1); d[k.strip().lower()] = [s.strip() for s in v.split(",") if s.strip()]
+    return d
+
+def check(s):
+    w, _, rest = s.partition(" "); b, _, n = s.lower().partition("*")
+    if (w == "open" and rest) or (w == "wait" and re.fullmatch(r"\d+(\.\d+)?", rest)): return
+    if b not in KEYS or (n and not n.isdigit()) or ("*" in s and not n): raise Oops(f"unknown button or step: {s}  (see: roku help)")
+
+def step(s):
+    w, _, rest = s.partition(" ")
+    if w == "open": open_app(rest)
+    elif w == "wait": time.sleep(min(float(rest), 60))
+    else:
+        b, _, n = s.lower().partition("*")
+        for _ in range(min(int(n or 1), 50)): press(KEYS[b])
+
+def run(steps):
+    for s in steps: check(s)      # all are checked before the first is pressed
+    for s in steps: step(s)
+
+def status():
+    i = xml("/query/device-info"); g = lambda k: clean(i.findtext(k))
+    print(f"{g('friendly-model-name') or g('model-name') or 'Roku'}, Roku OS {g('software-version')}, power: {g('power-mode') or 'unknown'}")
+    if g("ecp-setting-mode"): print("control by mobile apps:", g("ecp-setting-mode"))
+    a = xml("/query/active-app").find("app")
+    print("showing:", clean(a.text) if a is not None else "unknown")
+
+PAD = {"\x1b[A": "up", "\x1b[B": "down", "\x1b[C": "right", "\x1b[D": "left", "\r": "ok", "\n": "ok",
+    " ": "play", "\x7f": "back", "h": "home", "+": "volup", "=": "volup", "-": "voldown", "m": "mute",
+    ",": "rew", ".": "fwd", "r": "replay", "i": "info", "s": "search", "p": "on", "P": "off"}
+HELP = """arrows move   Enter ok   Backspace back   h home   space play/pause
+, rewind   . forward   r replay   i options (*)   s search
++ - volume   m mute   p on   P off
+t type text   o open an app   q quit"""
+
+def remote():
+    if not sys.stdin.isatty(): raise Oops(__doc__)
+    call("/query/device-info"); print(HELP)
+    fd = sys.stdin.fileno(); old = termios.tcgetattr(fd)
+    def say(m): sys.stdout.write("\r\x1b[K" + m); sys.stdout.flush()
+    try:
+        tty.setcbreak(fd)
+        while True:
+            k = os.read(fd, 1).decode("latin1")
+            if k == "\x1b" and select.select([fd], [], [], 0.05)[0]:
+                k += os.read(fd, 2).decode("latin1").replace("O", "[")
+            if k in ("q", "\x04", ""): break
+            try:
+                if k in PAD: press(KEYS[PAD[k]]); say(PAD[k])
+                elif k in "to":
+                    termios.tcsetattr(fd, termios.TCSADRAIN, old); say("")
+                    t = input("type: " if k == "t" else "open: ")
+                    if t: typing(t) if k == "t" else say("opened " + open_app(t))
+            except Oops as e: say(str(e).replace("\n", " "))
+            finally: tty.setcbreak(fd)
+    except KeyboardInterrupt: pass
+    finally: termios.tcsetattr(fd, termios.TCSADRAIN, old); print()
+
+def rofi(items, prompt, *more):
+    r = subprocess.run(["rofi", "-dmenu", "-i", "-p", prompt, *more], input="\n".join(items), capture_output=True, text=True)
+    return r.stdout.strip("\n") if r.returncode == 0 else ""
+
+def menu():
+    row = 0; names = ["play", "ok", "back", "home", "up", "down", "left", "right", "volup", "voldown", "mute", "rew", "fwd", "on", "off"]
+    items = ["mode: " + m for m in modes()] + ["open an app", "type text", "send screensaver photos"] + names
+    while True:
+        c = rofi(items, "roku", "-selected-row", str(row))
+        if c not in items: return
+        row = items.index(c)
+        if c.startswith("mode: "): return run(modes()[c[6:]])
+        if c == "open an app":
+            a = rofi([n for n, _ in apps()], "open"); return a and open_app(a)
+        if c.startswith("send"):
+            p = subprocess.run([PHOTOS, "send"], capture_output=True, text=True)
+            raise Oops((p.stdout + p.stderr).strip())
+        if c == "type text": return typing(rofi([], "type"))
+        run([c])
+
+def main(a):
+    c = a[0].lower() if a else "remote"
+    if c in ("help", "-h", "--help"): print(__doc__); print("modes:", ", ".join(modes()))
+    elif c == "photos": os.execv(PHOTOS, [PHOTOS, *a[1:]])
+    elif c == "remote": remote()
+    elif c == "menu":
+        try: menu()
+        except Oops as e: subprocess.run(["notify-send", "Roku", str(e)])
+    elif c == "status": status()
+    elif c == "apps": print("\n".join(n for n, _ in apps()))
+    elif c == "open" and a[1:]: print("opened", open_app(" ".join(a[1:])))
+    elif c == "youtube" and a[1:]: youtube(" ".join(a[1:]))
+    elif c == "type" and a[1:]: typing(" ".join(a[1:]))
+    elif c == "find":
+        if a[1:]:
+            if not home_ip(a[1]): raise Oops("that is not a home network address")
+            if not is_roku(a[1]): raise Oops("no Roku answers there")
+            save(a[1]); print("saved", a[1])
+        else: print("found and saved", find())
+    elif len(a) == 1 and c in modes(): run(modes()[c])
+    else: run(a)
+
+try: main(sys.argv[1:])
+except Oops as e: sys.exit(str(e))
+except KeyboardInterrupt: pass

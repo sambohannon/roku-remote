@@ -1,0 +1,343 @@
+#!/usr/bin/python3 -I
+# Your own pictures as the Roku TV's screensaver: roku photos [add FILE.../list/remove N/preview/send/set/setup]
+"""usage: (pictures live in ~/roku-photos; you can also just drop files there)
+  roku photos                 how many pictures, and what to do next
+  roku photos add FILE...     add pictures (jpg, png, webp)
+  roku photos list            numbered list
+  roku photos remove N...     take pictures out (moved to ~/roku-photos/unused)
+  roku photos preview         see them as the TV will show them (q closes)
+  roku photos send            put them on the TV
+  roku photos set seconds N   how long each picture stays (now in settings: 15)
+  roku photos set clock 12|24|off
+  roku photos setup           one time: get the TV ready
+Pictures go straight to the TV over your Wi-Fi, with location and camera details removed."""
+import getpass, json, os, re, shutil, subprocess, sys, tempfile, urllib.request, zipfile
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+HOME = Path.home()
+DIR, CONF = HOME / "roku-photos", HOME / ".config/roku"
+PASS, SETTINGS = CONF / "dev-password", CONF / "photos.json"
+TEST = os.environ.get("ROKU_TEST")
+if os.environ.get("ROKU_PHOTOS_TEST"):
+    DIR = Path(os.environ["ROKU_PHOTOS_TEST"]) / "photos"; CONF = DIR.parent
+    PASS, SETTINGS = CONF / "dev-password", CONF / "photos.json"
+NAME, TYPES, MOST = "My Photos", {".jpg", ".jpeg", ".png", ".webp"}, 30
+ROOM = 3_400_000          # Roku allows about 4 MB for a homemade app
+web = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+MANIFEST = f"""title={NAME}
+major_version=1
+minor_version=0
+build_version=0
+ui_resolutions=fhd
+mm_icon_focus_fhd=pkg:/icon.jpg
+splash_screen_fhd=pkg:/splash.jpg
+splash_color=#2a1b15
+screensaver_title={NAME}
+"""
+MAIN = """sub Main()
+    showPhotos()
+end sub
+
+sub RunScreenSaver()
+    showPhotos()
+end sub
+
+sub showPhotos()
+    screen = CreateObject("roSGScreen")
+    port = CreateObject("roMessagePort")
+    screen.setMessagePort(port)
+    scene = screen.CreateScene("Saver")
+    screen.show()
+    s = ParseJson(ReadAsciiFile("pkg:/settings.json"))
+    files = []
+    for each f in ListDir("pkg:/photos/")
+        files.push("pkg:/photos/" + f)
+    end for
+    scene.setup = { files: files, seconds: s.seconds, clock: s.clock }
+    while true
+        msg = wait(0, port)
+        if type(msg) = "roSGScreenEvent"
+            if msg.isScreenClosed() then return
+        end if
+    end while
+end sub
+"""
+XML = """<?xml version="1.0" encoding="utf-8" ?>
+<component name="Saver" extends="Scene">
+  <interface><field id="setup" type="assocarray" /></interface>
+  <script type="text/brightscript" uri="pkg:/components/Saver.brs" />
+  <children>
+    <Poster id="under" width="1920" height="1080" />
+    <Poster id="over" width="1920" height="1080" opacity="0" />
+    <Label id="shade" width="600" horizAlign="center" color="0x000000B0" font="font:LargeBoldSystemFont" />
+    <Label id="clock" width="600" horizAlign="center" color="0xFFFFFFE0" font="font:LargeBoldSystemFont" />
+    <Animation id="fade" duration="1.5" easeFunction="linear">
+      <FloatFieldInterpolator id="mix" key="[0.0, 1.0]" keyValue="[0.0, 1.0]" fieldToInterp="over.opacity" />
+    </Animation>
+    <Timer id="turn" />
+    <Timer id="tick" repeat="true" duration="5" />
+  </children>
+</component>
+"""
+SAVER = """sub init()
+    m.top.backgroundUri = ""
+    m.top.backgroundColor = "0x000000FF"
+    for each id in ["under", "over", "shade", "clock", "fade", "mix", "turn", "tick"]
+        m[id] = m.top.findNode(id)
+    end for
+    m.showOver = false
+    m.waiting = false
+    m.at = -1
+    m.corner = 0
+    m.failed = 0
+    m.under.observeField("loadStatus", "onLoad")
+    m.over.observeField("loadStatus", "onLoad")
+    m.turn.observeField("fire", "nextPhoto")
+    m.tick.observeField("fire", "showClock")
+    m.top.observeField("setup", "start")
+end sub
+
+sub start()
+    m.files = m.top.setup.files
+    m.mode = m.top.setup.clock
+    m.turn.duration = m.top.setup.seconds
+    ' shuffle, so it does not always begin with the same one
+    for i = m.files.count() - 1 to 1 step -1
+        j = Rnd(i + 1) - 1
+        t = m.files[i]
+        m.files[i] = m.files[j]
+        m.files[j] = t
+    end for
+    showClock()
+    m.tick.control = "start"
+    nextPhoto()
+end sub
+
+sub nextPhoto()
+    if m.files.count() = 0 then return
+    moveClock()
+    m.at = (m.at + 1) mod m.files.count()
+    if m.showOver then m.target = m.under else m.target = m.over
+    m.waiting = true
+    if m.target.uri = m.files[m.at]
+        swap()
+    else
+        m.target.uri = m.files[m.at]
+    end if
+end sub
+
+sub onLoad(event as object)
+    if not m.waiting then return
+    if event.getNode() <> m.target.id then return
+    if event.getData() = "ready"
+        m.failed = 0
+        swap()
+    else if event.getData() = "failed"
+        m.waiting = false
+        m.failed = m.failed + 1
+        if m.failed < m.files.count() then nextPhoto()
+    end if
+end sub
+
+sub swap()
+    m.waiting = false
+    if m.showOver then m.mix.keyValue = [1.0, 0.0] else m.mix.keyValue = [0.0, 1.0]
+    m.showOver = not m.showOver
+    m.fade.control = "start"
+    m.turn.control = "start"
+end sub
+
+sub moveClock()
+    ' a new corner each time, so nothing burns into the screen
+    spots = [[60, 930], [1260, 930], [1260, 70], [60, 70]]
+    m.corner = (m.corner + 1) mod 4
+    p = spots[m.corner]
+    m.clock.translation = p
+    m.shade.translation = [p[0] + 3, p[1] + 3]
+end sub
+
+sub showClock()
+    text = ""
+    if m.mode <> "off"
+        d = CreateObject("roDateTime")
+        d.toLocalTime()
+        h = d.getHours()
+        tail = ""
+        if m.mode = "12"
+            if h >= 12 then tail = " PM" else tail = " AM"
+            h = h mod 12
+            if h = 0 then h = 12
+        end if
+        mins = d.getMinutes().toStr()
+        if mins.len() = 1 then mins = "0" + mins
+        text = h.toStr() + ":" + mins + tail
+    end if
+    m.clock.text = text
+    m.shade.text = text
+end sub
+"""
+READY = """Do this once on the TV. The TV restarts, and Roku asks you to accept its developer agreement.
+ 1. On the TV's own remote press: Home Home Home  Up Up  Right Left Right Left Right
+ 2. Choose "Enable installer and restart", and accept.
+ 3. Make up a password when it asks (a new one, not one you use elsewhere).
+ 4. After the restart, run this again: roku photos setup"""
+
+class Oops(Exception): pass
+
+def photos():
+    if not DIR.is_dir(): return []
+    return sorted((p for p in DIR.iterdir() if p.is_file() and p.suffix.lower() in TYPES), key=lambda p: p.name.lower())
+
+def settings():
+    s = {"seconds": 15, "clock": "12"}
+    try: s.update(json.loads(SETTINGS.read_text()))
+    except (OSError, ValueError): pass
+    return s
+
+def keep(path, text, mode=0o600):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w") as f: f.write(text)
+
+def add(files):
+    DIR.mkdir(exist_ok=True); n = 0
+    for f in map(Path, files):
+        if f.suffix.lower() not in TYPES or not f.is_file():
+            print("skipped (not a jpg, png or webp picture):", f.name); continue
+        to, i = DIR / f.name, 2
+        while to.exists(): to = DIR / f"{f.stem}-{i}{f.suffix}"; i += 1
+        shutil.copyfile(f, to); n += 1
+    print(f"added {n}, now {len(photos())} pictures. To put them on the TV: roku photos send")
+
+def remove(ns):
+    ps = photos()
+    if not all(n.isdigit() and 1 <= int(n) <= len(ps) for n in ns): raise Oops("give numbers from: roku photos list")
+    (DIR / "unused").mkdir(exist_ok=True)
+    for n in {int(n) for n in ns}:
+        p, i = ps[n - 1], 2; to = DIR / "unused" / p.name
+        while to.exists(): to = DIR / "unused" / f"{p.stem}-{i}{p.suffix}"; i += 1
+        p.rename(to)
+    print(f"{len(photos())} pictures left. To update the TV: roku photos send")
+
+# the whole picture, on a blurred copy of itself where it does not fill the screen
+FIT = ("split[a][b];[a]scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,gblur=sigma=40,eq=brightness=-0.15[bg];"
+       "[b]scale=1920:1080:force_original_aspect_ratio=decrease[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,format=yuvj420p")
+
+def ffmpeg(*a):
+    return subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-y", *a], capture_output=True).returncode == 0
+
+def shrink(src, out, room):
+    link = out.with_suffix(".src"); link.symlink_to(src.resolve())
+    whole = out.with_suffix(".png")      # resized once, then only the quality is tried
+    ok = ffmpeg("-protocol_whitelist", "file", "-i", str(link), "-filter_complex", FIT, "-map_metadata", "-1", "-frames:v", "1", str(whole))
+    if ok:
+        for q in (3, 5, 8, 12, 18, 26, 31):
+            ok = ffmpeg("-i", str(whole), "-map_metadata", "-1", "-pix_fmt", "yuvj420p", "-q:v", str(q), str(out))
+            if not ok or out.stat().st_size <= room: break
+    link.unlink(); whole.unlink(missing_ok=True)
+    if not ok or not out.exists(): return f"cannot read {src.name}"
+    if out.stat().st_size > room: return f"{src.name} is too detailed to fit with this many pictures"
+
+def convert(to):
+    ps = photos()
+    if not ps: raise Oops("no pictures yet: roku photos add FILE...   (or drop them in ~/roku-photos)")
+    if len(ps) > MOST: raise Oops(f"{len(ps)} pictures, but only {MOST} fit; take some out: roku photos remove N")
+    room = min(ROOM // len(ps), 600_000)
+    with ThreadPoolExecutor(4) as pool:
+        bad = [e for e in pool.map(lambda x: shrink(x[1], to / f"{x[0]:03}.jpg", room), enumerate(ps, 1)) if e]
+    if bad: raise Oops("\n".join(bad))
+    return len(ps)
+
+def package(tmp):
+    pics = tmp / "photos"; pics.mkdir(); n = convert(pics); z = tmp / "photos.zip"
+    for name, size in (("icon", "540x405"), ("splash", "1920x1080")):
+        if not ffmpeg("-f", "lavfi", "-i", f"color=0xdd6b33:s={size}" if name == "icon" else f"color=0x2a1b15:s={size}", "-frames:v", "1", str(tmp / f"{name}.jpg")):
+            raise Oops("could not draw the icon")
+    with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED) as f:
+        for path, text in (("manifest", MANIFEST), ("source/main.brs", MAIN), ("components/Saver.xml", XML),
+                           ("components/Saver.brs", SAVER), ("settings.json", json.dumps(settings()))): f.writestr(path, text)
+        for p in (tmp / "icon.jpg", tmp / "splash.jpg"): f.write(p, p.name)
+        for p in sorted(pics.glob("*.jpg")): f.write(p, "photos/" + p.name)
+    return z, n
+
+def ask(path):
+    try:
+        with web.open(f"http://{TEST or address() + ':8060'}{path}", timeout=5) as r: return ET.fromstring(r.read(2_000_000))
+    except (OSError, ET.ParseError): raise Oops("the TV does not answer. Is it on?")
+
+def address():
+    try: return (HOME / ".config/roku/address").read_text().strip()
+    except OSError: raise Oops("first find the TV: roku find")
+
+def ready():
+    if not TEST and subprocess.run([str(Path(__file__).resolve().parent / "roku"), "status"], capture_output=True).returncode:
+        raise Oops("the TV does not answer. Is it on?")          # also finds it again if its address changed
+    if ask("/query/device-info").findtext("developer-enabled") != "true": raise Oops(READY)
+
+def installer(page, *form):
+    word = PASS.read_text().strip().replace("\\", "\\\\").replace('"', '\\"')
+    r = subprocess.run(["curl", "-q", "-sS", "--noproxy", "*", "-m", "90", "--digest", "-K", "-", "-w", "\n%{http_code}", *form,
+        f"http://{TEST or address()}{page}"], input=f'user = "rokudev:{word}"\n', capture_output=True, text=True, errors="replace")
+    if r.returncode: raise Oops("the TV's installer does not answer: " + r.stderr.strip())
+    body, _, code = r.stdout.rpartition("\n")
+    if code == "401": raise Oops("the TV did not accept the password; set it again: roku photos setup")
+    if code != "200": raise Oops(f"the TV's installer answered with error {code}")
+    return body
+
+def setup():
+    ready()
+    old = PASS.read_text() if PASS.exists() else None
+    keep(PASS, getpass.getpass("the developer password you made on the TV: ") + "\n")
+    try: installer("/")
+    except Oops:
+        if old is None: PASS.unlink()
+        else: keep(PASS, old)
+        raise
+    print("the TV is ready. Next: roku photos send")
+
+def send(force):
+    if not photos(): convert(None)
+    ready()
+    if not PASS.exists(): raise Oops("first: roku photos setup")
+    other = [a.text for a in ask("/query/apps") if a.get("id") == "dev" and a.text != NAME]
+    if other and not force: raise Oops(f"the TV has room for one homemade app, and {other[0]!r} is there. To replace it: roku photos send --replace")
+    with tempfile.TemporaryDirectory() as t:
+        z, n = package(Path(t)); size = z.stat().st_size
+        said = installer("/plugin_install", "-F", "mysubmit=Replace", "-F", f"archive=@{z}")
+    if re.search(r"Install Failure", said, re.I):
+        raise Oops("the TV refused it: " + re.sub(r"<[^>]*>|[^\x20-\x7e]", " ", said[said.lower().index("install failure"):])[:200])
+    if not re.search(r"Install Success|Identical to previous", said, re.I): raise Oops("the TV gave no clear answer; look at the TV to see if it worked")
+    print(f"{n} pictures sent ({size / 1e6:.1f} MB). The TV shows them now as a test; press Home to leave.\n"
+          f"First time only, on the TV: Settings > Theme > Screensavers > {NAME}")
+
+def change(a):
+    s = settings()
+    if len(a) == 2 and a[0] == "seconds" and a[1].isdigit() and 3 <= int(a[1]) <= 3600: s["seconds"] = int(a[1])
+    elif len(a) == 2 and a[0] == "clock" and a[1] in ("12", "24", "off"): s["clock"] = a[1]
+    else: raise Oops("roku photos set seconds 3-3600   or   roku photos set clock 12|24|off")
+    keep(SETTINGS, json.dumps(s) + "\n"); print("saved. To update the TV: roku photos send")
+
+def main(a):
+    c, rest = (a[0], a[1:]) if a else ("", [])
+    if c in ("help", "-h", "--help"): print(__doc__)
+    elif not c:
+        s = settings(); print(f"{len(photos())} pictures in {DIR}, {s['seconds']} seconds each, clock {s['clock']}")
+        print("next: " + ("roku photos add FILE..." if not photos() else "roku photos setup" if not PASS.exists() else "roku photos send") + "   (all commands: roku photos help)")
+    elif c == "add" and rest: add(rest)
+    elif c == "list": print("\n".join(f"{i:2}  {p.name}" for i, p in enumerate(photos(), 1)) or "no pictures yet")
+    elif c == "remove" and rest: remove(rest)
+    elif c == "preview":
+        with tempfile.TemporaryDirectory() as t: convert(Path(t)); subprocess.run(["feh", "-F", "-Z", t])
+    elif c == "send" and rest in ([], ["--replace"]): send(bool(rest))
+    elif c == "set": change(rest)
+    elif c == "setup": setup()
+    elif c == "_package" and len(rest) == 1:      # for tests: write the package here
+        with tempfile.TemporaryDirectory() as t: shutil.copyfile(package(Path(t))[0], rest[0])
+    else: sys.exit(__doc__)
+
+try: main(sys.argv[1:])
+except Oops as e: sys.exit(str(e))
+except KeyboardInterrupt: pass
