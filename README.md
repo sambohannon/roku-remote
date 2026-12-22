@@ -2,7 +2,8 @@
 
 Control a Roku TV or player from the Linux terminal, and use your own pictures as its screensaver.
 
-- No account, no cloud, nothing running in the background. It talks to the TV over your home network only.
+- No account, no cloud, nothing running in the background. It talks to the TV over your home network.
+- The one exception: `roku youtube WORDS` looks the words up on youtube.com from your computer.
 - Plain Python 3, no Python packages.
 - Finds the TV by itself, also while a VPN is on.
 
@@ -29,6 +30,7 @@ roku menu               # pop-up menu (rofi)
 roku home               # press a button
 roku volup*5            # press it five times
 roku open youtube       # open an app by part of its name
+roku youtube lofi music # play the first YouTube match, or give a link
 roku type blade runner  # type into the box on the screen
 roku status
 roku movie              # a mode: several steps in one
